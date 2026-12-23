@@ -90,12 +90,13 @@ jobs:
         if [[ "${{ matrix.job.flutter-version }}" == "3.22.3" ]]; then
           # Default Flutter 3.22.3: extended_text 14 needs a newer Dart, so downgrade for resolution.
           sed -i -e 's/extended_text: 14.0.0/extended_text: 13.0.0/g' flutter/pubspec.yaml
+          git apply .github/patches/flutter_3.22_bridge_pubspec.lock.diff
         else
           # Flutter 3.44 bridge for Windows arm64: match that build's source/pubspec state so the
           # generated *.freezed.dart compiles against the same Flutter/freezed it resolves.
           bash .github/patches/apply_flutter_3.44_source_patches.sh
         fi
-        pushd flutter && flutter pub get && popd
+        pushd flutter && flutter pub get --enforce-lockfile && popd
     - name: Run flutter rust bridge
       run: |
         ~/.cargo/bin/flutter_rust_bridge_codegen --rust-input ./src/flutter_ffi.rs --dart-output ./flutter/lib/generated_bridge.dart --c-output ./flutter/macos/Runner/bridge_generated.h
@@ -203,7 +204,7 @@ jobs:
     - name: Test local text composer
       working-directory: flutter
       run: |
-        flutter pub get
+        flutter pub get --enforce-lockfile
         flutter test test/local_text_input_test.dart --reporter expanded
         dart analyze lib/mobile/widgets/local_text_input.dart
         dart analyze test/local_text_input_test.dart
@@ -313,17 +314,19 @@ jobs:
         sed -i 's/org.gradle.jvmargs=-Xmx1024M/org.gradle.jvmargs=-Xmx2g/g' flutter/android/gradle.properties
         sed -i 's/signingConfigs.release/signingConfigs.debug/g' flutter/android/app/build.gradle
         cp "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" flutter/android/app/src/main/jniLibs/arm64-v8a/
+        version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+        apk="RustDesk-IME-$version-arm64.apk"
         cd flutter
-        flutter build apk --release --target-platform android-arm64 --split-per-abi --build-name 1.5.3-ime.1 --build-number 1003
+        flutter build apk --release --target-platform android-arm64 --split-per-abi --build-name "$version-ime.1" --build-number 1004
         mkdir -p ../apk
         build_tools_dir=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
-        "$build_tools_dir/apksigner" sign --ks "$RUNNER_TEMP/ime.p12" --ks-type PKCS12 --ks-key-alias "$IME_KEY_ALIAS" --ks-pass env:IME_KEYSTORE_PASSWORD --key-pass env:IME_KEYSTORE_PASSWORD --v3-signing-enabled true --v4-signing-enabled false --out ../apk/RustDesk-IME-1.5.3-arm64.apk build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
-        "$build_tools_dir/apksigner" verify --verbose --print-certs ../apk/RustDesk-IME-1.5.3-arm64.apk > "$RUNNER_TEMP/apk-signature.txt"
+        "$build_tools_dir/apksigner" sign --ks "$RUNNER_TEMP/ime.p12" --ks-type PKCS12 --ks-key-alias "$IME_KEY_ALIAS" --ks-pass env:IME_KEYSTORE_PASSWORD --key-pass env:IME_KEYSTORE_PASSWORD --v3-signing-enabled true --v4-signing-enabled false --out "../apk/$apk" build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+        "$build_tools_dir/apksigner" verify --verbose --print-certs "../apk/$apk" > "$RUNNER_TEMP/apk-signature.txt"
         grep -q "certificate SHA-256 digest: $fingerprint" "$RUNNER_TEMP/apk-signature.txt"
-        "$build_tools_dir/zipalign" -c -P 16 4 ../apk/RustDesk-IME-1.5.3-arm64.apk
+        "$build_tools_dir/zipalign" -c -P 16 4 "../apk/$apk"
         cd ../apk
-        sha256sum *.apk > SHA256SUMS.txt
-        unzip -Z1 RustDesk-IME-1.5.3-arm64.apk | awk -F/ '/^lib\// {print $2}' | sort -u > abis.txt
+        sha256sum "$apk" > SHA256SUMS.txt
+        unzip -Z1 "$apk" | awk -F/ '/^lib\// {print $2}' | sort -u > abis.txt
         test "$(cat abis.txt)" = arm64-v8a
     - name: Upload APK
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
@@ -392,7 +395,7 @@ jobs:
         (cd apk && sha256sum --check SHA256SUMS.txt)
         echo "value=$version" >> "$GITHUB_OUTPUT"
     - name: Publish
-      uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844
+      uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3
       with:
         tag_name: ${{ steps.version.outputs.value }}-ime.1
         target_commitish: ${{ github.sha }}
@@ -401,6 +404,7 @@ jobs:
         generate_release_notes: false
         draft: false
         prerelease: false
+        make_latest: true
         fail_on_unmatched_files: true
         files: |
           apk/RustDesk-IME-${{ steps.version.outputs.value }}-arm64.apk

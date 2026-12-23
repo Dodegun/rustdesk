@@ -2,7 +2,9 @@
 set -euo pipefail
 mkdir -p crash-evidence
 app_id=com.dodegun.rustdesk.ime
-apk=apk/RustDesk-IME-1.5.3-arm64.apk
+apks=(apk/RustDesk-IME-*-arm64.apk)
+[[ ${#apks[@]} -eq 1 && -f "${apks[0]}" ]]
+apk=${apks[0]}
 finish() {
   local exit_code=$?
   adb logcat -d -v threadtime > crash-evidence/logcat.txt 2>&1 || true
