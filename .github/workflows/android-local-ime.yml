@@ -17,7 +17,36 @@ env:
   VCPKG_COMMIT_ID: 9e593bb18ea69cc5095e012465dcd675a822ed0d
   NDK_VERSION: r28c
 jobs:
+  version:
+    if: github.repository == 'Dodegun/rustdesk' && github.ref == 'refs/heads/android-local-ime'
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      number: ${{ steps.check.outputs.number }}
+    steps:
+    - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      with:
+        persist-credentials: false
+    - name: Check version
+      id: check
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+        published=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')
+        [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+        [[ "$published" =~ ^[0-9]+\.[0-9]+\.[0-9]+-ime\.[0-9]+$ ]]
+        current=${published%-ime.*}
+        if [[ "$version" == "$current" || "$(printf '%s\n' "$current" "$version" | sort -V | tail -1)" != "$version" ]]; then
+          echo "Already published: $published"
+          exit 0
+        fi
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+        echo "number=$((1004 + GITHUB_RUN_NUMBER))" >> "$GITHUB_OUTPUT"
   generate-bridge:
+    needs: version
+    if: needs.version.outputs.version != ''
     runs-on: ${{ matrix.job.os }}
     strategy:
       fail-fast: false
@@ -29,25 +58,10 @@ jobs:
           flutter-version: 3.22.3
           artifact-name: bridge-artifact
     steps:
-    - name: Check signing key
-      env:
-        IME_KEYSTORE_BASE64: ${{ secrets.ANDROID_IME_KEYSTORE_BASE64 }}
-        IME_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_IME_KEYSTORE_PASSWORD }}
-        IME_KEY_ALIAS: ${{ secrets.ANDROID_IME_KEY_ALIAS }}
-        IME_CERT_SHA256: ${{ secrets.ANDROID_IME_CERT_SHA256 }}
-      run: |
-        set -euo pipefail
-        if [[ -z "$IME_KEYSTORE_BASE64" || -z "$IME_KEYSTORE_PASSWORD" || -z "$IME_KEY_ALIAS" || -z "$IME_CERT_SHA256" ]]; then
-          echo 'Missing signing settings.' >&2
-          exit 1
-        fi
-        umask 077
-        printf '%s' "$IME_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/ime.keystore"
-        fingerprint=$(keytool -exportcert -keystore "$RUNNER_TEMP/ime.keystore" -storetype PKCS12 -storepass:env IME_KEYSTORE_PASSWORD -alias "$IME_KEY_ALIAS" | sha256sum | cut -d' ' -f1)
-        test "$fingerprint" = "$IME_CERT_SHA256"
     - name: Checkout source code
       uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
       with:
+        persist-credentials: false
         submodules: recursive
     - name: Install prerequisites
       run: |
@@ -119,6 +133,7 @@ jobs:
       RUST_VERSION: '1.75'
   build-rustdesk-android:
     needs:
+    - version
     - generate-bridge
     name: build rustdesk android apk ${{ matrix.job.target }}
     runs-on: ${{ matrix.job.os }}
@@ -184,6 +199,7 @@ jobs:
     - name: Checkout source code
       uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
       with:
+        persist-credentials: false
         submodules: recursive
     - name: Install flutter
       uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
@@ -297,6 +313,44 @@ jobs:
     - name: Build ARM64 APK
       env:
         ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        VERSION: ${{ needs.version.outputs.version }}
+        NUMBER: ${{ needs.version.outputs.number }}
+      run: |
+        set -euo pipefail
+        sed -i 's/org.gradle.jvmargs=-Xmx1024M/org.gradle.jvmargs=-Xmx2g/g' flutter/android/gradle.properties
+        sed -i 's/signingConfigs.release/signingConfigs.debug/g' flutter/android/app/build.gradle
+        cp "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" flutter/android/app/src/main/jniLibs/arm64-v8a/
+        cd flutter
+        flutter build apk --release --target-platform android-arm64 --split-per-abi --build-name "$VERSION-ime.1" --build-number "$NUMBER"
+    - name: Upload build
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: Android-arm64
+        path: flutter/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+        if-no-files-found: error
+        retention-days: 2
+    timeout-minutes: 90
+  sign:
+    needs: [version, build-rustdesk-android]
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+    - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      with:
+        name: Android-arm64
+        path: input
+    - name: Check package
+      env:
+        VERSION: ${{ needs.version.outputs.version }}
+        NUMBER: ${{ needs.version.outputs.number }}
+      run: |
+        set -euo pipefail
+        build_tools_dir=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+        "$build_tools_dir/aapt" dump badging input/app-arm64-v8a-release.apk > "$RUNNER_TEMP/package.txt"
+        grep -Fq "package: name='com.dodegun.rustdesk.ime' versionCode='$((NUMBER + 2000))' versionName='$VERSION-ime.1'" "$RUNNER_TEMP/package.txt"
+    - name: Sign APK
+      env:
+        VERSION: ${{ needs.version.outputs.version }}
         IME_KEYSTORE_BASE64: ${{ secrets.ANDROID_IME_KEYSTORE_BASE64 }}
         IME_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_IME_KEYSTORE_PASSWORD }}
         IME_KEY_ALIAS: ${{ secrets.ANDROID_IME_KEY_ALIAS }}
@@ -308,23 +362,18 @@ jobs:
         test -n "$IME_KEY_ALIAS"
         test -n "$IME_CERT_SHA256"
         umask 077
+        trap 'rm -f "$RUNNER_TEMP/ime.p12"' EXIT
         printf '%s' "$IME_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/ime.p12"
         fingerprint=$(keytool -exportcert -keystore "$RUNNER_TEMP/ime.p12" -storetype PKCS12 -storepass:env IME_KEYSTORE_PASSWORD -alias "$IME_KEY_ALIAS" | sha256sum | cut -d' ' -f1)
         test "$fingerprint" = "$IME_CERT_SHA256"
-        sed -i 's/org.gradle.jvmargs=-Xmx1024M/org.gradle.jvmargs=-Xmx2g/g' flutter/android/gradle.properties
-        sed -i 's/signingConfigs.release/signingConfigs.debug/g' flutter/android/app/build.gradle
-        cp "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" flutter/android/app/src/main/jniLibs/arm64-v8a/
-        version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
-        apk="RustDesk-IME-$version-arm64.apk"
-        cd flutter
-        flutter build apk --release --target-platform android-arm64 --split-per-abi --build-name "$version-ime.1" --build-number 1004
-        mkdir -p ../apk
+        mkdir -p apk
+        apk="RustDesk-IME-$VERSION-arm64.apk"
         build_tools_dir=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
-        "$build_tools_dir/apksigner" sign --ks "$RUNNER_TEMP/ime.p12" --ks-type PKCS12 --ks-key-alias "$IME_KEY_ALIAS" --ks-pass env:IME_KEYSTORE_PASSWORD --key-pass env:IME_KEYSTORE_PASSWORD --v3-signing-enabled true --v4-signing-enabled false --out "../apk/$apk" build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
-        "$build_tools_dir/apksigner" verify --verbose --print-certs "../apk/$apk" > "$RUNNER_TEMP/apk-signature.txt"
+        "$build_tools_dir/apksigner" sign --ks "$RUNNER_TEMP/ime.p12" --ks-type PKCS12 --ks-key-alias "$IME_KEY_ALIAS" --ks-pass env:IME_KEYSTORE_PASSWORD --key-pass env:IME_KEYSTORE_PASSWORD --v3-signing-enabled true --v4-signing-enabled false --out "apk/$apk" input/app-arm64-v8a-release.apk
+        "$build_tools_dir/apksigner" verify --verbose --print-certs "apk/$apk" > "$RUNNER_TEMP/apk-signature.txt"
         grep -q "certificate SHA-256 digest: $fingerprint" "$RUNNER_TEMP/apk-signature.txt"
-        "$build_tools_dir/zipalign" -c -P 16 4 "../apk/$apk"
-        cd ../apk
+        "$build_tools_dir/zipalign" -c -P 16 4 "apk/$apk"
+        cd apk
         sha256sum "$apk" > SHA256SUMS.txt
         unzip -Z1 "$apk" | awk -F/ '/^lib\// {print $2}' | sort -u > abis.txt
         test "$(cat abis.txt)" = arm64-v8a
@@ -334,15 +383,16 @@ jobs:
         name: RustDesk-IME-arm64
         path: apk/
         if-no-files-found: error
-    timeout-minutes: 90
   apk-crash-smoke:
     name: Run built ARM64 APK (Android 15 ARM translation)
     needs:
-    - build-rustdesk-android
+    - sign
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
     - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      with:
+        persist-credentials: false
     - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
       with:
         name: RustDesk-IME-arm64
@@ -372,7 +422,7 @@ jobs:
   release:
     name: Release
     needs:
-    - build-rustdesk-android
+    - sign
     - apk-crash-smoke
     if: github.repository == 'Dodegun/rustdesk' && github.ref == 'refs/heads/android-local-ime'
     runs-on: ubuntu-24.04
@@ -393,7 +443,10 @@ jobs:
         version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
         test -f "apk/RustDesk-IME-$version-arm64.apk"
         (cd apk && sha256sum --check SHA256SUMS.txt)
+        test "$(gh api "repos/$GITHUB_REPOSITORY/branches/android-local-ime" --jq '.commit.sha')" = "$GITHUB_SHA"
         echo "value=$version" >> "$GITHUB_OUTPUT"
+      env:
+        GH_TOKEN: ${{ github.token }}
     - name: Publish
       uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3
       with:
@@ -405,6 +458,7 @@ jobs:
         draft: false
         prerelease: false
         make_latest: true
+        overwrite_files: false
         fail_on_unmatched_files: true
         files: |
           apk/RustDesk-IME-${{ steps.version.outputs.value }}-arm64.apk
