@@ -1,0 +1,80 @@
+name: Android APK
+run-name: Check RustDesk
+'on':
+  schedule:
+    - cron: '17 22 * * *'
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rustdesk-version-check
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.repository == 'Dodegun/rustdesk' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.latest.outputs.version }}
+    steps:
+      - name: Check releases
+        id: latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(gh api repos/rustdesk/rustdesk/releases/latest --jq 'select(.draft == false and .prerelease == false) | .tag_name')
+          published=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$published" =~ ^[0-9]+\.[0-9]+\.[0-9]+-ime\.[0-9]+$ ]]
+          echo "RustDesk $version / $published"
+          current=${published%-ime.*}
+          if [[ "$current" != "$version" && "$(printf '%s\n' "$current" "$version" | sort -V | tail -1)" == "$version" ]]; then
+            echo "version=$version" >> "$GITHUB_OUTPUT"
+          fi
+
+  update:
+    needs: check
+    if: needs.check.outputs.version != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: android-local-ime
+          fetch-depth: 0
+      - name: Update Android
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          current=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          [[ "$current" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$(printf '%s\n' "$current" "$VERSION" | sort -V | tail -1)" == "$VERSION" ]]
+          if [[ "$current" != "$VERSION" ]]; then
+            git fetch --no-tags --no-recurse-submodules https://github.com/rustdesk/rustdesk.git \
+              "refs/tags/$current:refs/upstream/$current" "refs/tags/$VERSION:refs/upstream/$VERSION"
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git diff --binary --full-index "refs/upstream/$current" "refs/upstream/$VERSION" \
+              -- . ':(exclude).github/workflows' | git apply --index --3way --whitespace=nowarn
+            git diff --cached --quiet -- .github/workflows .github/scripts/ime-apk-smoke.sh .gitmodules
+            test "$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')" = "$VERSION"
+            grep -qF 'applicationId "com.dodegun.rustdesk.ime"' flutter/android/app/build.gradle
+            grep -qF 'onPressed: _showLocalTextInput' flutter/lib/mobile/pages/remote_page.dart
+            git commit -m "Update to $VERSION"
+            git push origin HEAD:refs/heads/android-local-ime
+          fi
+      - name: Start Android build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$(gh api "repos/$GITHUB_REPOSITORY/branches/android-local-ime" --jq '.commit.sha')"
+          gh workflow run android-local-ime.yml --repo "$GITHUB_REPOSITORY" --ref android-local-ime
